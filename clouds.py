@@ -4,7 +4,8 @@ Cloud types: cumulus, stratus, stratocumulus, altocumulus, cirrus,
 cumulonimbus, nimbostratus.  Noise volumes are generated on the GPU with a
 compute shader; the sky is ray-marched every frame in a fragment shader with
 Beer-Lambert extinction, dual-lobe Henyey-Greenstein phase, powder effect and a
-multiple-scattering approximation.
+multiple-scattering approximation.  Clouds drift, billow upward, form and
+dissolve over time, at a rate set per cloud type.
 
 Run:   uv run clouds.py               (interactive)
        uv run clouds.py --type 6      (start with cumulonimbus)
@@ -16,7 +17,8 @@ Controls
   Shift          move faster            arrows   sun azimuth / elevation
   + / -          coverage               [ / ]    wind speed
   R              render scale           F        quality (march steps)
-  Space          pause wind             V        vsync
+  , / .          slow / speed time      Space    pause
+  V              vsync
   P              save screenshot        Esc      quit
 """
 
@@ -152,7 +154,9 @@ uniform vec3  uCamPos;
 uniform mat3  uCamRot;
 uniform float uFovTan;
 uniform vec3  uSunDir;
-uniform float uTime;
+// animated noise-space offsets, in tiles (accumulated and wrapped on the CPU)
+uniform vec3  uWeatherOff, uWeatherOff2;   // xz drift; z = life-cycle phase
+uniform vec3  uBaseOff, uDetailOff;        // drift, and updraft in y
 uniform int   uSteps;
 
 // cloud-type parameters
@@ -165,7 +169,6 @@ uniform vec3  uGrad;                  // rise end, fall start, top taper
 uniform float uAnvil;                 // anvil spread at top (cumulonimbus)
 uniform float uShear;                 // horizontal skew with height (m)
 uniform vec2  uStretch;               // horizontal anisotropy
-uniform float uWind;                  // wind speed (m/s)
 uniform float uAmbient;
 uniform float uHaze;                  // aerial-perspective distance (m)
 uniform vec3  uCell;                  // single storm cell: x, z, radius (radius 0 = off)
@@ -214,17 +217,18 @@ float heightGrad(float h) {
 
 float cloudDensity(vec3 p, bool cheap) {
     float h = saturate((p.y - uBottom) / (uTop - uBottom));
-    vec3 wind = vec3(1.0, 0.0, 0.25) * uTime * uWind;
-    vec3 q = p + wind;
+    vec3 q = p;
     q.x += h * h * uShear;
 
-    // weather map (large-scale coverage)
-    vec2 wuv = (p.xz + wind.xz * 0.6) / uWeatherTile;
-    float wm1 = textureLod(uBase, vec3(wuv, 0.21), 0.0).g;
-    float wm2 = textureLod(uBase, vec3(wuv * 0.37 + 0.5, 0.63), 0.0).r;
+    // weather map (large-scale coverage); moving through its third axis makes
+    // clouds form and dissolve in place
+    vec2 wuv = p.xz / uWeatherTile;
+    float wm1 = textureLod(uBase, vec3(wuv, 0.21) + uWeatherOff, 0.0).g;
+    float wm2 = textureLod(uBase, vec3(wuv * 0.37 + 0.5, 0.63) + uWeatherOff2, 0.0).r;
     float wm = smoothstep(0.25, 0.85, wm1 * 0.55 + wm2 * 0.45);
     vec3 bq = q / uBaseTile;
     bq.xz /= uStretch;
+    bq += uBaseOff;
     vec4 n = textureLod(uBase, bq, max(gLod - 2.0, 0.0));
     float lowFbm = dot(n.gba, vec3(.625, .25, .125));
     float base = remap(n.r, lowFbm - 1.0, 1.0, 0.0, 1.0);
@@ -247,6 +251,7 @@ float cloudDensity(vec3 p, bool cheap) {
         // small fair-weather cumulus around the storm (flat base, rounded top)
         float fh = h / 0.11;
         float field = uCoverage * 0.8 * smoothstep(0.6, 1.0, wm);
+        field *= smoothstep(6000.0, 14000.0, length(p.xz));   // keep the view of the storm clear
         float stormPart = max(tower, anvil);
         cov = max(1.15 * stormPart, field * (1.0 - 0.6 * fh));
         hg = mix(smoothstep(0.0, 0.08, fh) * (1.0 - smoothstep(0.55, 1.0, fh)), hg, stormPart);
@@ -257,8 +262,9 @@ float cloudDensity(vec3 p, bool cheap) {
     float d = saturate(remap(base, 1.0 - cov, 1.0, 0.0, 1.0));
     if (d <= 0.0 || cheap) return d * uDensity;
 
-    vec3 dq = (q + wind * 0.4) / uDetailTile;
+    vec3 dq = q / uDetailTile;
     dq.xz /= sqrt(uStretch);
+    dq += uDetailOff;
     vec3 dn = textureLod(uDetail, dq, gLod).rgb;
     float hf = dot(dn, vec3(.625, .25, .125));
     hf = mix(1.0 - hf, hf, saturate(h * 6.0));       // wispy base, billowy tops
@@ -422,6 +428,8 @@ void main() { fragColor = texture(uTex, vUV); }
 # Cloud types
 # --------------------------------------------------------------------------
 #   cam = (x, y, z, yaw_deg, pitch_deg); sun = (azimuth_deg, elevation_deg)
+#   life = seconds for a cloud to form or dissolve; rise = updraft speed (m/s).
+#   Both are faster than nature so the change is visible at 1x time.
 
 _DEFAULTS = dict(anvil=0.0, cell=(0.0, 0.0, 0.0), ambient=1.0, haze=30000.0)
 
@@ -429,52 +437,52 @@ PRESETS: list[tuple[str, dict]] = [
     ("Cumulus", dict(
         bottom=1500, top=3600, coverage=0.58, cov_var=0.8, density=0.045,
         base_tile=9000, detail_tile=1300, weather_tile=16000, detail_str=0.4,
-        grad=(0.08, 0.5, 0.45), shear=300, stretch=(1, 1), wind=10,
+        grad=(0.08, 0.5, 0.45), shear=300, stretch=(1, 1), wind=10, life=80, rise=14,
         cam=(0, 200, 0, 0, 10), sun=(35, 35))),
     ("Stratus", dict(
         bottom=400, top=1100, coverage=1.0, cov_var=0.25, density=0.09,
         base_tile=16000, detail_tile=2500, weather_tile=40000, detail_str=0.25,
-        grad=(0.15, 0.75, 0.0), shear=0, stretch=(2.5, 1.5), wind=6,
+        grad=(0.15, 0.75, 0.0), shear=0, stretch=(2.5, 1.5), wind=6, life=200, rise=2,
         cam=(0, 60, 0, 0, 8), sun=(30, 30))),
     ("Stratocumulus", dict(
         bottom=900, top=1900, coverage=0.66, cov_var=0.25, density=0.04,
         base_tile=4200, detail_tile=900, weather_tile=25000, detail_str=0.45,
-        grad=(0.15, 0.45, 0.3), shear=200, stretch=(1.4, 1), wind=8,
+        grad=(0.15, 0.45, 0.3), shear=200, stretch=(1.4, 1), wind=8, life=120, rise=6,
         cam=(0, 120, 0, 0, 14), sun=(40, 25))),
     ("Altocumulus", dict(
         bottom=3800, top=4500, coverage=0.75, cov_var=0.45, density=0.04,
         base_tile=2200, detail_tile=500, weather_tile=18000, detail_str=0.4,
-        grad=(0.2, 0.45, 0.35), shear=100, stretch=(1.3, 1), wind=12,
+        grad=(0.2, 0.45, 0.35), shear=100, stretch=(1.3, 1), wind=12, life=90, rise=4,
         cam=(0, 150, 0, 0, 25), sun=(60, 20))),
     ("Cirrus", dict(
         bottom=8500, top=9700, coverage=0.55, cov_var=0.8, density=0.006,
         base_tile=9000, detail_tile=700, weather_tile=30000, detail_str=0.8,
-        grad=(0.3, 0.55, 0.0), shear=3000, stretch=(10, 1), wind=30,
+        grad=(0.3, 0.55, 0.0), shear=3000, stretch=(10, 1), wind=30, life=150, rise=1,
         ambient=1.1, cam=(0, 100, 0, 0, 30), sun=(20, 30))),
     ("Cumulonimbus", dict(
         bottom=900, top=12500, coverage=0.75, cov_var=0.9, density=0.05,
         base_tile=11000, detail_tile=1800, weather_tile=12000, detail_str=0.35,
-        grad=(0.02, 0.97, 0.0), anvil=1.0, shear=5000, stretch=(1, 1), wind=8,
+        grad=(0.02, 0.97, 0.0), anvil=1.0, shear=5000, stretch=(1, 1), wind=8, life=150, rise=35,
         cell=(0.0, -32000.0, 8000.0), haze=110000.0, cam=(0, 300, 0, 0, 16),
         sun=(-70, 28))),
     ("Nimbostratus", dict(
         bottom=600, top=4500, coverage=0.95, cov_var=0.6, density=0.05,
         base_tile=8000, detail_tile=1500, weather_tile=20000, detail_str=0.5,
-        grad=(0.1, 0.7, 0.0), shear=500, stretch=(1.5, 1), wind=12,
+        grad=(0.1, 0.7, 0.0), shear=500, stretch=(1.5, 1), wind=12, life=180, rise=5,
         ambient=0.85, cam=(0, 150, 0, 0, 6), sun=(30, 40))),
 ]
 PRESETS = [(n, {**_DEFAULTS, **p}) for n, p in PRESETS]
 
 PARAM_KEYS = ["bottom", "top", "coverage", "cov_var", "density", "base_tile",
               "detail_tile", "weather_tile", "detail_str", "grad", "anvil",
-              "shear", "stretch", "wind", "ambient", "cell", "haze"]
+              "shear", "stretch", "wind", "life", "rise", "ambient", "cell", "haze"]
 
 UNIFORM_NAMES = {
     "bottom": "uBottom", "top": "uTop", "coverage": "uCoverage",
     "cov_var": "uCovVar", "density": "uDensity", "base_tile": "uBaseTile",
     "detail_tile": "uDetailTile", "weather_tile": "uWeatherTile",
     "detail_str": "uDetailStr", "grad": "uGrad", "anvil": "uAnvil",
-    "shear": "uShear", "stretch": "uStretch", "wind": "uWind",
+    "shear": "uShear", "stretch": "uStretch",
     "ambient": "uAmbient", "cell": "uCell", "haze": "uHaze",
 }
 
@@ -558,7 +566,8 @@ class CloudApp:
         self.sun_target: tuple[float, float] | None = None
         self.cov_offset = 0.0
         self.wind_mul = 1.0
-        self.sim_time = 0.0
+        self.time_mul = 1.0
+        self._reset_motion()
         self.paused = False
 
         self.dragging = False
@@ -638,6 +647,10 @@ class CloudApp:
             self.wind_mul = min(self.wind_mul * 1.5, 40.0)
         elif key == glfw.KEY_LEFT_BRACKET:
             self.wind_mul = max(self.wind_mul / 1.5, 0.05)
+        elif key == glfw.KEY_PERIOD:
+            self.time_mul = min(self.time_mul * 2.0, 32.0)
+        elif key == glfw.KEY_COMMA:
+            self.time_mul = max(self.time_mul / 2.0, 0.125)
         elif key == glfw.KEY_P:
             self.screenshot(Path(f"clouds_{PRESETS[self.type_i][0].lower()}_{int(time.time())}.png"))
 
@@ -697,7 +710,33 @@ class CloudApp:
         if glfw.get_key(w, glfw.KEY_DOWN): self.sun_el = max(-5.0, self.sun_el - sun_rate); self.sun_target = None
 
         if not self.paused:
-            self.sim_time += dt * self.wind_mul
+            self._advance(dt * self.time_mul)
+
+    def _reset_motion(self):
+        self.weather_off = np.zeros(3)
+        self.weather_off2 = np.zeros(3)
+        self.base_off = np.zeros(3)
+        self.detail_off = np.zeros(3)
+
+    def _advance(self, dt: float):
+        """Drift, grow and dissolve the clouds by dt simulated seconds.
+
+        Offsets are integrated in tile units, so changing the wind or cloud type
+        never makes the sky jump, and wrapping them keeps float32 precision.
+        """
+        p = self.params
+        wind = p["wind"] * self.wind_mul * dt * np.array([1.0, 0.25])
+        stretch = np.array(p["stretch"])
+        rise = p["rise"] * dt
+        phase = 0.25 * dt / p["life"]      # the weather noise has 4 cells per tile
+
+        wx, wz = wind * 0.6 / p["weather_tile"]
+        bx, bz = wind / p["base_tile"] / stretch
+        dx, dz = wind * 1.4 / p["detail_tile"] / np.sqrt(stretch)
+        self.weather_off = (self.weather_off + (wx, wz, phase)) % 1.0
+        self.weather_off2 = (self.weather_off2 + (wx * 0.37, wz * 0.37, phase * 0.6)) % 1.0
+        self.base_off = (self.base_off + (bx, -rise / p["base_tile"], bz)) % 1.0
+        self.detail_off = (self.detail_off + (dx, -1.5 * rise / p["detail_tile"], dz)) % 1.0
 
     # -- rendering -------------------------------------------------------
     def render(self):
@@ -719,7 +758,10 @@ class CloudApp:
         cam_rot.write(self._rotation().T.astype("f4").tobytes())
         prog["uFovTan"] = math.tan(math.radians(65.0) / 2)
         prog["uRes"] = self.fb_size
-        prog["uTime"] = self.sim_time
+        prog["uWeatherOff"] = tuple(self.weather_off)
+        prog["uWeatherOff2"] = tuple(self.weather_off2)
+        prog["uBaseOff"] = tuple(self.base_off)
+        prog["uDetailOff"] = tuple(self.detail_off)
         prog["uSteps"] = self.STEPS[self.steps_i]
 
         self.base_tex.use(0)
@@ -759,7 +801,7 @@ class CloudApp:
                     self.win,
                     f"Volumetric Clouds — [{self.type_i + 1}] {PRESETS[self.type_i][0]}  |  "
                     f"{fps:.0f} fps  |  scale {self.SCALES[self.scale_i]:.2f}  |  "
-                    f"{self.STEPS[self.steps_i]} steps  |  {self.renderer}")
+                    f"{self.STEPS[self.steps_i]} steps  |  time {self.time_mul:g}x  |  {self.renderer}")
         glfw.terminate()
 
     def render_all(self, out_dir: Path, sim_time: float = 0.0):
@@ -769,7 +811,8 @@ class CloudApp:
             self.params = {k: p[k] for k in PARAM_KEYS}
             self.cam = list(p["cam"])
             self.sun_az, self.sun_el = p["sun"]
-            self.sim_time = sim_time
+            self._reset_motion()
+            self._advance(sim_time)
             self.render()
             self.ctx.finish()
             frames = 20
@@ -788,11 +831,13 @@ def main():
     ap.add_argument("--type", type=int, default=1, help="initial cloud type 1-%d" % len(PRESETS))
     ap.add_argument("--size", default="1600x900", help="window size WxH")
     ap.add_argument("--screenshots", type=Path, help="render all types to this directory and exit")
+    ap.add_argument("--time", type=float, default=0.0,
+                    help="simulated seconds to advance before --screenshots (default 0)")
     args = ap.parse_args()
     w, h = (int(v) for v in args.size.lower().split("x"))
     app = CloudApp(w, h, (args.type - 1) % len(PRESETS), visible=args.screenshots is None)
     if args.screenshots:
-        app.render_all(args.screenshots)
+        app.render_all(args.screenshots, args.time)
     else:
         app.run()
 
