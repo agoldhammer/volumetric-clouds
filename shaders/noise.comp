@@ -1,0 +1,73 @@
+#version 430
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+layout(rgba8, binding = 0) writeonly uniform image3D uOut;
+uniform int uSize;
+uniform int uMode;   // 0 = base shape volume, 1 = detail volume
+
+vec3 hash33(vec3 p3) {
+    p3 = fract(p3 * vec3(.1031, .1030, .0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+// Tileable inverted Worley (cellular) noise.
+float worley(vec3 p, float freq) {
+    p *= freq;
+    vec3 id = floor(p), f = fract(p);
+    float md = 1.0;
+    for (int z = -1; z <= 1; z++)
+    for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+        vec3 o = vec3(x, y, z);
+        vec3 r = o + hash33(mod(id + o, freq)) - f;
+        md = min(md, dot(r, r));
+    }
+    return 1.0 - sqrt(md);
+}
+
+float wfbm(vec3 p, float f) {
+    return worley(p, f) * .625 + worley(p, 2.0 * f) * .25 + worley(p, 4.0 * f) * .125;
+}
+
+vec3 grad(vec3 c, float freq) {
+    return normalize(hash33(mod(c, freq) + 71.7) * 2.0 - 1.0);
+}
+
+// Tileable gradient (Perlin) noise, roughly [-1, 1].
+float gnoise(vec3 p, float freq) {
+    p *= freq;
+    vec3 i = floor(p), f = fract(p);
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n000 = dot(grad(i + vec3(0,0,0), freq), f - vec3(0,0,0));
+    float n100 = dot(grad(i + vec3(1,0,0), freq), f - vec3(1,0,0));
+    float n010 = dot(grad(i + vec3(0,1,0), freq), f - vec3(0,1,0));
+    float n110 = dot(grad(i + vec3(1,1,0), freq), f - vec3(1,1,0));
+    float n001 = dot(grad(i + vec3(0,0,1), freq), f - vec3(0,0,1));
+    float n101 = dot(grad(i + vec3(1,0,1), freq), f - vec3(1,0,1));
+    float n011 = dot(grad(i + vec3(0,1,1), freq), f - vec3(0,1,1));
+    float n111 = dot(grad(i + vec3(1,1,1), freq), f - vec3(1,1,1));
+    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+}
+
+float pfbm(vec3 p, float f, int oct) {
+    float s = 0.0, a = 1.0, n = 0.0;
+    for (int i = 0; i < oct; i++) { s += gnoise(p, f) * a; n += a; a *= 0.5; f *= 2.0; }
+    return s / n;
+}
+
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, ivec3(uSize)))) return;
+    vec3 p = (vec3(g) + 0.5) / float(uSize);
+    vec4 o;
+    if (uMode == 0) {
+        float perlin = clamp(pfbm(p, 4.0, 6) * 1.6 + 0.5, 0.0, 1.0);
+        float w = wfbm(p, 4.0);
+        float pw = clamp(mix(w, 1.0, perlin) * 0.5 + perlin * 0.5, 0.0, 1.0); // Perlin-Worley
+        o = vec4(pw, w, wfbm(p, 8.0), wfbm(p, 16.0));
+    } else {
+        o = vec4(wfbm(p, 4.0), wfbm(p, 8.0), wfbm(p, 16.0), 1.0);
+    }
+    imageStore(uOut, g, o);
+}
