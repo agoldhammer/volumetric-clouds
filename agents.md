@@ -1,0 +1,1 @@
+# Use python, latest version, install with uv, use uv to set environment
