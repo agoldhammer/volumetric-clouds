@@ -3,6 +3,8 @@ name = "volumetric-clouds"
 version = "0.1.0"
 description = "Real-time GPU volumetric cloud renderer (7 cloud types)"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Art Goldhammer", email = "art.goldhammer@gmail.com" }
 ]
