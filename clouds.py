@@ -30,6 +30,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from typing import overload
 
 
 def _running_in_wsl() -> bool:
@@ -478,6 +479,10 @@ UNIFORM_NAMES = {
 }
 
 
+@overload
+def lerp(a: float, b: float, k: float) -> float: ...
+@overload
+def lerp(a: tuple[float, ...], b: tuple[float, ...], k: float) -> tuple[float, ...]: ...
 def lerp(a, b, k):
     if isinstance(a, tuple):
         return tuple(x + (y - x) * k for x, y in zip(a, b))
@@ -538,16 +543,19 @@ class CloudApp:
 
         self.scale_i = 1
         self.steps_i = 1
-        self.fbo = None
+        self.fbo: moderngl.Framebuffer | None = None
         self.fb_size = (0, 0)
 
         self.type_i = start_type
         name, p = PRESETS[start_type]
         self.params = {k: p[k] for k in PARAM_KEYS}
         self.target = dict(self.params)
-        self.cam = list(p["cam"])
-        self.cam_target = None
+        self.cam: list[float] = list(p["cam"])
+        self.cam_target: list[float] | None = None
+        self.sun_az: float
+        self.sun_el: float
         self.sun_az, self.sun_el = p["sun"]
+        self.sun_target: tuple[float, float] | None = None
         self.cov_offset = 0.0
         self.wind_mul = 1.0
         self.sim_time = 0.0
@@ -659,7 +667,7 @@ class CloudApp:
             self.params[key] = lerp(self.params[key], self.target[key], k)
         if self.cam_target is not None:
             self.cam = [lerp(a, b, k) for a, b in zip(self.cam, self.cam_target)]
-        if getattr(self, "sun_target", None):
+        if self.sun_target is not None:
             self.sun_az = lerp(self.sun_az, self.sun_target[0], k)
             self.sun_el = lerp(self.sun_el, self.sun_target[1], k)
 
@@ -694,22 +702,25 @@ class CloudApp:
     # -- rendering -------------------------------------------------------
     def render(self):
         win_size = self._ensure_fbo()
+        assert self.fbo is not None
         prog = self.cloud_prog
         for key, uname in UNIFORM_NAMES.items():
             v = self.params[key]
             if key == "coverage":
                 v = max(0.0, min(1.0, v + self.cov_offset))
             if uname in prog:
-                prog[uname].value = v
+                prog[uname] = v
         az, el = math.radians(self.sun_az), math.radians(self.sun_el)
         sun = (math.sin(az) * math.cos(el), math.sin(el), -math.cos(az) * math.cos(el))
-        prog["uSunDir"].value = sun
-        prog["uCamPos"].value = tuple(self.cam[:3])
-        prog["uCamRot"].write(self._rotation().T.astype("f4").tobytes())
-        prog["uFovTan"].value = math.tan(math.radians(65.0) / 2)
-        prog["uRes"].value = self.fb_size
-        prog["uTime"].value = self.sim_time
-        prog["uSteps"].value = self.STEPS[self.steps_i]
+        prog["uSunDir"] = sun
+        prog["uCamPos"] = tuple(self.cam[:3])
+        cam_rot = prog["uCamRot"]
+        assert isinstance(cam_rot, moderngl.Uniform)
+        cam_rot.write(self._rotation().T.astype("f4").tobytes())
+        prog["uFovTan"] = math.tan(math.radians(65.0) / 2)
+        prog["uRes"] = self.fb_size
+        prog["uTime"] = self.sim_time
+        prog["uSteps"] = self.STEPS[self.steps_i]
 
         self.base_tex.use(0)
         self.detail_tex.use(1)
@@ -728,7 +739,8 @@ class CloudApp:
         print(f"Saved {path}")
 
     def run(self):
-        print(__doc__.split("Controls", 1)[1].join(["Controls", ""]))
+        if __doc__:  # None under python -OO
+            print(__doc__.split("Controls", 1)[1].join(["Controls", ""]))
         last = time.perf_counter()
         fps_t, frames = last, 0
         while not glfw.window_should_close(self.win):
